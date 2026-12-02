@@ -2,7 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+
+	xurlErrors "github.com/xdevplatform/xurl/errors"
 	"github.com/xdevplatform/xurl/utils"
 )
 
@@ -36,6 +39,10 @@ func handleRequestError(clientErr error) error {
 	var rawJSON json.RawMessage
 	if json.Unmarshal([]byte(clientErr.Error()), &rawJSON) == nil {
 		utils.FormatAndPrintResponse(rawJSON)
+		var apiErr *xurlErrors.Error
+		if errors.As(clientErr, &apiErr) && apiErr.RequestID != "" {
+			return fmt.Errorf("request failed (request-id: %s)", apiErr.RequestID)
+		}
 		return fmt.Errorf("request failed")
 	}
 	return clientErr

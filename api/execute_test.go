@@ -52,4 +52,20 @@ func TestHandleRequestError(t *testing.T) {
 		assert.Equal(t, "request failed", got.Error())
 		assert.Contains(t, buf.String(), "bad request", "the JSON error body should be printed")
 	})
+
+	t.Run("JSON API error includes request-id when present", func(t *testing.T) {
+		var buf bytes.Buffer
+		defer redirectColor(&buf)()
+
+		apiErr := xurlErrors.NewAPIErrorWithMetadata(
+			[]byte(`{"title":"Too Many Requests","status":429}`),
+			429,
+			"0123456789abcdef",
+		)
+		got := handleRequestError(apiErr)
+
+		require.Error(t, got)
+		assert.Equal(t, "request failed (request-id: 0123456789abcdef)", got.Error())
+		assert.Contains(t, buf.String(), "Too Many Requests")
+	})
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,14 +23,15 @@ import (
 
 // RequestOptions contains common options for API requests
 type RequestOptions struct {
-	Method   string
-	Endpoint string
-	Headers  []string
-	Data     string
-	AuthType string
-	Username string
-	Verbose  bool
-	Trace    bool
+	Method     string
+	Endpoint   string
+	Headers    []string
+	Data       string
+	AuthType   string
+	Username   string
+	Verbose    bool
+	Trace      bool
+	MaxRetries int
 }
 
 // MultipartOptions contains options specific to multipart requests
@@ -62,6 +64,8 @@ type ApiClient struct {
 	// clients leave it false so a missing credential surfaces as a clear auth
 	// error instead of a confusing server-side 401.
 	allowUnauthenticated bool
+	sleep                func(time.Duration)
+	now                  func() time.Time
 }
 
 // NewApiClient creates a new ApiClient
@@ -158,22 +162,136 @@ func (c *ApiClient) BuildMultipartRequest(options MultipartOptions) (*http.Reque
 	)
 }
 
-// SendRequest sends an HTTP request
+// SendRequest sends an HTTP request, optionally retrying 429 and 503 responses
+// when options.MaxRetries > 0 using Retry-After / rate-limit reset headers.
 func (c *ApiClient) SendRequest(options RequestOptions) (json.RawMessage, error) {
-	req, err := c.BuildRequest(options)
-	if err != nil {
-		return nil, err
+	maxRetries := options.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
 	}
 
-	c.logRequest(req, options.Verbose)
+	for attempt := 0; ; attempt++ {
+		req, err := c.BuildRequest(options)
+		if err != nil {
+			return nil, err
+		}
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, xurlErrors.NewHTTPError(err)
+		c.logRequest(req, options.Verbose)
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, xurlErrors.NewHTTPError(err)
+		}
+
+		if attempt < maxRetries && isRetryableStatus(resp.StatusCode) {
+			delay := retryDelay(resp, attempt, c.currentTime())
+			reqID := responseRequestID(resp)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			if reqID != "" {
+				fmt.Fprintf(
+					os.Stderr,
+					"Retrying in %s (attempt %d/%d, status %d, request-id: %s)\n",
+					delay.Round(time.Second),
+					attempt+1,
+					maxRetries,
+					resp.StatusCode,
+					reqID,
+				)
+			} else {
+				fmt.Fprintf(
+					os.Stderr,
+					"Retrying in %s (attempt %d/%d, status %d)\n",
+					delay.Round(time.Second),
+					attempt+1,
+					maxRetries,
+					resp.StatusCode,
+				)
+			}
+			c.sleepFor(delay)
+			continue
+		}
+
+		res, procErr := c.processResponse(resp, options.Verbose)
+		resp.Body.Close()
+		return res, procErr
 	}
-	defer resp.Body.Close()
+}
 
-	return c.processResponse(resp, options.Verbose)
+func (c *ApiClient) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *ApiClient) sleepFor(d time.Duration) {
+	if c.sleep != nil {
+		c.sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+func isRetryableStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable
+}
+
+// retryDelay computes how long to wait before retrying a 429/503 response:
+// 1. Standard RFC 9110 Retry-After header (delta-seconds or HTTP-date).
+// 2. X API rate-limit reset headers on 429 (x-rate-limit-reset, 24h reset).
+// 3. Exponential backoff (1s, 2s, 4s, ...) capped at 60s.
+func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
+	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if secs < 1 {
+				secs = 1
+			}
+			return time.Duration(secs) * time.Second
+		}
+		if t, err := http.ParseTime(raw); err == nil {
+			d := t.Sub(now)
+			if d < time.Second {
+				return time.Second
+			}
+			return d.Round(time.Second)
+		}
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		for _, hdr := range []string{
+			"X-Rate-Limit-Reset",
+			"X-User-Limit-24hour-Reset",
+			"X-App-Limit-24hour-Reset",
+		} {
+			if raw := strings.TrimSpace(resp.Header.Get(hdr)); raw != "" {
+				if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 {
+					d := time.Unix(epoch, 0).Sub(now)
+					if d < time.Second {
+						return time.Second
+					}
+					return d.Round(time.Second)
+				}
+			}
+		}
+	}
+
+	backoff := time.Second << min(attempt, 6)
+	if backoff > 60*time.Second {
+		return 60 * time.Second
+	}
+	return backoff
+}
+
+func responseRequestID(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(resp.Header.Get("X-Request-Id")); id != "" {
+		return id
+	}
+	return strings.TrimSpace(resp.Header.Get("X-Transaction-Id"))
 }
 
 // SendMultipartRequest sends an HTTP request with multipart form data
@@ -244,7 +362,7 @@ func (c *ApiClient) StreamRequest(options RequestOptions) error {
 			return xurlErrors.NewJSONError(err)
 		}
 
-		return xurlErrors.NewAPIError(js)
+		return xurlErrors.NewAPIErrorWithMetadata(js, resp.StatusCode, responseRequestID(resp))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -425,10 +543,15 @@ func (c *ApiClient) processResponse(resp *http.Response, verbose bool) (json.Raw
 		fmt.Println()
 	}
 
+	reqID := responseRequestID(resp)
+
 	var js json.RawMessage
 	if len(responseBody) > 0 {
 		if err := json.Unmarshal(responseBody, &js); err != nil {
 			if resp.StatusCode >= 400 {
+				if reqID != "" {
+					return nil, xurlErrors.NewHTTPError(fmt.Errorf("HTTP error: %s (request-id: %s)", resp.Status, reqID))
+				}
 				return nil, xurlErrors.NewHTTPError(fmt.Errorf("HTTP error: %s", resp.Status))
 			}
 			js = json.RawMessage("{}")
@@ -438,7 +561,7 @@ func (c *ApiClient) processResponse(resp *http.Response, verbose bool) (json.Raw
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, xurlErrors.NewAPIError(js)
+		return nil, xurlErrors.NewAPIErrorWithMetadata(js, resp.StatusCode, reqID)
 	}
 
 	return js, nil
