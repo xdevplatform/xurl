@@ -17,9 +17,11 @@ const (
 )
 
 type Error struct {
-	Type    string
-	Message string
-	cause   error
+	Type       string
+	Message    string
+	StatusCode int
+	RequestID  string
+	cause      error
 }
 
 func (e *Error) Error() string {
@@ -68,6 +70,15 @@ func NewInvalidMethodError(method string) *Error {
 
 func NewAPIError(data json.RawMessage) *Error {
 	return NewError(ErrTypeAPI, string(data), nil)
+}
+
+func NewAPIErrorWithMetadata(data json.RawMessage, statusCode int, requestID string) *Error {
+	return &Error{
+		Type:       ErrTypeAPI,
+		Message:    string(data),
+		StatusCode: statusCode,
+		RequestID:  requestID,
+	}
 }
 
 func NewJSONError(cause error) *Error {
