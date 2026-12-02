@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -657,5 +658,38 @@ func TestSendRequestRetriesWithRetryAfterAndSurfacesRequestID(t *testing.T) {
 		assert.Equal(t, int32(2), calls.Load())
 		assert.Equal(t, []time.Duration{3 * time.Second}, sleeps)
 		assert.Equal(t, []string{"payload-bytes", "payload-bytes"}, receivedBodies)
+	})
+
+	t.Run("prefers exhausted 24-hour reset window over non-exhausted 15-minute window", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		// 15-minute window still has quota remaining; 24-hour user window is exhausted.
+		resp.Header.Set("X-Rate-Limit-Remaining", "80")
+		resp.Header.Set("X-Rate-Limit-Reset", strconv.FormatInt(fixedNow.Add(15*time.Second).Unix(), 10))
+		resp.Header.Set("X-User-Limit-24hour-Remaining", "0")
+		resp.Header.Set("X-User-Limit-24hour-Reset", strconv.FormatInt(fixedNow.Add(time.Hour).Unix(), 10))
+
+		delay := retryDelay(resp, 0, fixedNow)
+		assert.Equal(t, time.Hour, delay)
+	})
+
+	t.Run("rounds sub-second reset waits up so retries never fire early", func(t *testing.T) {
+		nowWithNanos := fixedNow.Add(600 * time.Millisecond) // 14.4s before fixedNow + 15s
+
+		resetResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		resetResp.Header.Set("X-Rate-Limit-Reset", strconv.FormatInt(fixedNow.Add(15*time.Second).Unix(), 10))
+		assert.Equal(t, 15*time.Second, retryDelay(resetResp, 0, nowWithNanos))
+
+		dateResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		dateResp.Header.Set("Retry-After", fixedNow.Add(15*time.Second).Format(http.TimeFormat))
+		assert.Equal(t, 15*time.Second, retryDelay(dateResp, 0, nowWithNanos))
 	})
 }

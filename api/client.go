@@ -259,7 +259,9 @@ func isRetryableStatus(statusCode int) bool {
 
 // retryDelay computes how long to wait before retrying a 429/503 response:
 // 1. Standard RFC 9110 Retry-After header (delta-seconds or HTTP-date).
-// 2. X API rate-limit reset headers on 429 (x-rate-limit-reset, 24h reset).
+// 2. X API rate-limit reset headers on 429: prefers the latest reset among
+//    exhausted windows (`*-Remaining: 0`), falling back to the latest valid
+//    reset header across 15m and 24h windows.
 // 3. Exponential backoff (1s, 2s, 4s, ...) capped at 60s.
 func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
@@ -270,29 +272,50 @@ func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
 			return time.Duration(secs) * time.Second
 		}
 		if t, err := http.ParseTime(raw); err == nil {
-			d := t.Sub(now)
-			if d < time.Second {
-				return time.Second
-			}
-			return d.Round(time.Second)
+			return ceilSeconds(t.Sub(now))
 		}
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		for _, hdr := range []string{
-			"X-Rate-Limit-Reset",
-			"X-User-Limit-24hour-Reset",
-			"X-App-Limit-24hour-Reset",
-		} {
-			if raw := strings.TrimSpace(resp.Header.Get(hdr)); raw != "" {
-				if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil && epoch > 0 {
-					d := time.Unix(epoch, 0).Sub(now)
-					if d < time.Second {
-						return time.Second
+		type windowHeaders struct {
+			remaining string
+			reset     string
+		}
+		windows := []windowHeaders{
+			{remaining: "X-Rate-Limit-Remaining", reset: "X-Rate-Limit-Reset"},
+			{remaining: "X-User-Limit-24hour-Remaining", reset: "X-User-Limit-24hour-Reset"},
+			{remaining: "X-App-Limit-24hour-Remaining", reset: "X-App-Limit-24hour-Reset"},
+		}
+
+		var exhaustedReset int64
+		var fallbackReset int64
+		for _, w := range windows {
+			rawReset := strings.TrimSpace(resp.Header.Get(w.reset))
+			if rawReset == "" {
+				continue
+			}
+			epoch, err := strconv.ParseInt(rawReset, 10, 64)
+			if err != nil || epoch <= 0 {
+				continue
+			}
+			if epoch > fallbackReset {
+				fallbackReset = epoch
+			}
+			if rawRem := strings.TrimSpace(resp.Header.Get(w.remaining)); rawRem != "" {
+				if rem, err := strconv.ParseInt(rawRem, 10, 64); err == nil && rem <= 0 {
+					if epoch > exhaustedReset {
+						exhaustedReset = epoch
 					}
-					return d.Round(time.Second)
 				}
 			}
+		}
+
+		chosenReset := exhaustedReset
+		if chosenReset == 0 {
+			chosenReset = fallbackReset
+		}
+		if chosenReset > 0 {
+			return ceilSeconds(time.Unix(chosenReset, 0).Sub(now))
 		}
 	}
 
@@ -301,6 +324,18 @@ func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
 		return 60 * time.Second
 	}
 	return backoff
+}
+
+// ceilSeconds rounds d up to the next whole second (minimum 1s) so retries
+// never fire before a rate-limit reset boundary.
+func ceilSeconds(d time.Duration) time.Duration {
+	if d <= time.Second {
+		return time.Second
+	}
+	if rem := d % time.Second; rem > 0 {
+		return d - rem + time.Second
+	}
+	return d
 }
 
 func responseRequestID(resp *http.Response) string {
