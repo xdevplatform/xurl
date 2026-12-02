@@ -165,20 +165,41 @@ func (c *ApiClient) BuildMultipartRequest(options MultipartOptions) (*http.Reque
 // SendRequest sends an HTTP request, optionally retrying 429 and 503 responses
 // when options.MaxRetries > 0 using Retry-After / rate-limit reset headers.
 func (c *ApiClient) SendRequest(options RequestOptions) (json.RawMessage, error) {
-	maxRetries := options.MaxRetries
+	resp, err := c.doWithRetry(
+		c.client,
+		options.MaxRetries,
+		func() (*http.Request, error) { return c.BuildRequest(options) },
+		func(req *http.Request) { c.logRequest(req, options.Verbose) },
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	return c.processResponse(resp, options.Verbose)
+}
+
+func (c *ApiClient) doWithRetry(
+	httpClient *http.Client,
+	maxRetries int,
+	build func() (*http.Request, error),
+	logReq func(*http.Request),
+) (*http.Response, error) {
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
 
 	for attempt := 0; ; attempt++ {
-		req, err := c.BuildRequest(options)
+		req, err := build()
 		if err != nil {
 			return nil, err
 		}
 
-		c.logRequest(req, options.Verbose)
+		if logReq != nil {
+			logReq(req)
+		}
 
-		resp, err := c.client.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, xurlErrors.NewHTTPError(err)
 		}
@@ -213,9 +234,7 @@ func (c *ApiClient) SendRequest(options RequestOptions) (json.RawMessage, error)
 			continue
 		}
 
-		res, procErr := c.processResponse(resp, options.Verbose)
-		resp.Body.Close()
-		return res, procErr
+		return resp, nil
 	}
 }
 
@@ -294,50 +313,51 @@ func responseRequestID(resp *http.Response) string {
 	return strings.TrimSpace(resp.Header.Get("X-Transaction-Id"))
 }
 
-// SendMultipartRequest sends an HTTP request with multipart form data
+// SendMultipartRequest sends an HTTP request with multipart form data,
+// optionally retrying 429 and 503 responses when options.MaxRetries > 0.
 func (c *ApiClient) SendMultipartRequest(options MultipartOptions) (json.RawMessage, error) {
-	req, err := c.BuildMultipartRequest(options)
+	resp, err := c.doWithRetry(
+		c.client,
+		options.MaxRetries,
+		func() (*http.Request, error) { return c.BuildMultipartRequest(options) },
+		func(req *http.Request) { c.logRequest(req, options.Verbose) },
+	)
 	if err != nil {
 		return nil, err
-	}
-
-	c.logRequest(req, options.Verbose)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, xurlErrors.NewHTTPError(err)
 	}
 	defer resp.Body.Close()
 
 	return c.processResponse(resp, options.Verbose)
 }
 
-// StreamRequest sends an HTTP request and streams the response
+// StreamRequest sends an HTTP request and streams the response, optionally
+// retrying initial connection 429 and 503 responses when options.MaxRetries > 0.
 func (c *ApiClient) StreamRequest(options RequestOptions) error {
-	req, err := c.BuildRequest(options)
-	if err != nil {
-		return err
-	}
-
-	if options.Verbose {
-		fmt.Printf("\033[1;34m> %s\033[0m %s\n", req.Method, req.URL)
-		for key, values := range req.Header {
-			for _, value := range values {
-				fmt.Printf("\033[1;36m> %s\033[0m: %s\n", key, value)
-			}
-		}
-		fmt.Println()
-	}
-
-	client := &http.Client{
-		Timeout: 0,
+	streamClient := &http.Client{
+		Timeout:   0,
+		Transport: c.client.Transport,
 	}
 
 	fmt.Printf("\033[1;32mConnecting to streaming endpoint: %s\033[0m\n", options.Endpoint)
 
-	resp, err := client.Do(req)
+	resp, err := c.doWithRetry(
+		streamClient,
+		options.MaxRetries,
+		func() (*http.Request, error) { return c.BuildRequest(options) },
+		func(req *http.Request) {
+			if options.Verbose {
+				fmt.Printf("\033[1;34m> %s\033[0m %s\n", req.Method, req.URL)
+				for key, values := range req.Header {
+					for _, value := range values {
+						fmt.Printf("\033[1;36m> %s\033[0m: %s\n", key, value)
+					}
+				}
+				fmt.Println()
+			}
+		},
+	)
 	if err != nil {
-		return xurlErrors.NewHTTPError(err)
+		return err
 	}
 	defer resp.Body.Close()
 

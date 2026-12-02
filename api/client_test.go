@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -578,5 +579,83 @@ func TestSendRequestRetriesWithRetryAfterAndSurfacesRequestID(t *testing.T) {
 		var apiErr *xurlErrors.Error
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, "tx-fallback-id", apiErr.RequestID)
+	})
+
+	t.Run("StreamRequest retries 429 using Retry-After before streaming", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "4")
+				w.Header().Set("X-Request-Id", "stream-429-id")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{\"data\":{\"id\":\"1\"}}\n"))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		err := client.StreamRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/search/stream",
+			MaxRetries: 2,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{4 * time.Second}, sleeps)
+	})
+
+	t.Run("SendMultipartRequest retries 429 and rebuilds multipart body", func(t *testing.T) {
+		var calls atomic.Int32
+		var receivedBodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.ParseMultipartForm(1024))
+			f, _, err := r.FormFile("media")
+			require.NoError(t, err)
+			data, err := io.ReadAll(f)
+			f.Close()
+			require.NoError(t, err)
+			receivedBodies = append(receivedBodies, string(data))
+
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"id":"media-1"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		res, err := client.SendMultipartRequest(MultipartOptions{
+			RequestOptions: RequestOptions{
+				Method:     "POST",
+				Endpoint:   "/2/media/upload/123/append",
+				MaxRetries: 2,
+			},
+			FormFields: map[string]string{"segment_index": "0"},
+			FileField:  "media",
+			FileName:   "chunk.bin",
+			FileData:   []byte("payload-bytes"),
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"data":{"id":"media-1"}}`, string(res))
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{3 * time.Second}, sleeps)
+		assert.Equal(t, []string{"payload-bytes", "payload-bytes"}, receivedBodies)
 	})
 }
