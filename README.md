@@ -310,17 +310,19 @@ All diagnostics are written to stderr so stdout stays a clean JSON-RPC channel.
 
 `xurl` can help you quickly set up a temporary webhook URL to receive events from the X API. This is useful for development and testing.
 
-1.  **Start the local webhook server with ngrok:**
+1.  **Start the webhook receiver on an ngrok tunnel:**
 
-    Run the `webhook start` command. This will start a local server and use ngrok to create a public URL that forwards to your local server. You will be prompted for your ngrok authtoken if it's not already configured via the `NGROK_AUTHTOKEN` environment variable.
+    Run the `webhook start` command. It serves webhook requests directly on the ngrok tunnel; it does not bind a local HTTP port. You will be prompted for your ngrok authtoken if it's not already configured via the `NGROK_AUTHTOKEN` environment variable.
 
     ```bash
     xurl webhook start
-    # Or with a specific port and output file for POST bodies
+    # Or with a forwarding-label port and output file for POST bodies
     xurl webhook start -p 8081 -o webhook_events.log
     ```
 
-    The command will output an ngrok URL (e.g., `https://your-unique-id.ngrok-free.app/webhook`). Note this URL.
+    The command will output a public webhook URL (e.g., `https://your-unique-id.ngrok-free.app/webhook`). Use this URL for webhook registration and manual CRC checks, such as `https://your-unique-id.ngrok-free.app/webhook?crc_token=test`.
+
+    `--port` (`-p`, default `8080`) only sets the `localhost:<port>` forwarding label displayed in ngrok's dashboard and API. It does not open a localhost endpoint or change where requests are served.
 
 2.  **Register the webhook with the X API:**
 
@@ -331,7 +333,7 @@ All diagnostics are written to stderr so stdout stays a clean JSON-RPC channel.
     xurl --auth app /2/webhooks -d '{"url": "<your ngrok url>"}' -X POST
     ```
 
-    Your local `xurl webhook start` server will then handle the CRC handshake from Twitter and log incoming POST events (and write them to a file if `-o` was used).
+    The `xurl webhook start` receiver will then handle the CRC handshake from X through the public tunnel and log incoming POST events (and write them to a file if `-o` was used).
 
 ### Media Upload
 
