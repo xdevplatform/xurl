@@ -631,10 +631,44 @@ func (s *TokenStore) saveToFile() error {
 		return errors.NewJSONError(err)
 	}
 
-	err = os.WriteFile(s.FilePath, data, 0600)
+	// Write-then-rename so a concurrent reader never sees a truncated file.
+	target := s.FilePath
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		target = resolved
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*.tmp")
 	if err != nil {
 		return errors.NewIOError(err)
 	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return errors.NewIOError(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return errors.NewIOError(err)
+	}
+	if err := os.Rename(tmp.Name(), target); err != nil {
+		return errors.NewIOError(err)
+	}
 
+	return nil
+}
+
+// Reload re-reads the store from disk, picking up tokens that another process
+// has rotated since this one started.
+func (s *TokenStore) Reload() error {
+	data, err := os.ReadFile(s.FilePath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.NewIOError(err)
+	}
+	fresh := &TokenStore{Apps: make(map[string]*App), FilePath: s.FilePath}
+	fresh.loadFromData(data)
+	if len(fresh.Apps) > 0 {
+		s.Apps, s.DefaultApp = fresh.Apps, fresh.DefaultApp
+	}
 	return nil
 }

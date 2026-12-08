@@ -2,10 +2,14 @@ package auth
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -808,4 +812,120 @@ func TestHeadlessLoginRejectsStateMismatch(t *testing.T) {
 	_, err = hl.Complete("http://localhost:8080/callback?state=bogus&code=abc")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "state mismatch")
+}
+
+// rotatingTokenServer behaves like X: each refresh token is single-use, and
+// every successful refresh issues a new one.
+func rotatingTokenServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var mu sync.Mutex
+	valid := "rt-0"
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		mu.Lock()
+		defer mu.Unlock()
+		if r.PostForm.Get("refresh_token") != valid {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": "invalid_request"})
+			return
+		}
+		n := refreshes.Add(1)
+		valid = fmt.Sprintf("rt-%d", n)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  fmt.Sprintf("at-%d", n),
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+			"refresh_token": valid,
+		})
+	}))
+	return server, &refreshes
+}
+
+// newProcessAuth simulates a separate xurl process: its own in-memory store
+// loaded from the shared file.
+func newProcessAuth(t *testing.T, filePath, tokenURL string) *Auth {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("cross-process locking is not implemented on Windows")
+	}
+	t.Setenv("HOME", t.TempDir())
+	ts := &store.TokenStore{Apps: make(map[string]*store.App), FilePath: filePath}
+	require.NoError(t, ts.Reload())
+	return NewAuth(&config.Config{TokenURL: tokenURL}).WithTokenStore(ts)
+}
+
+func TestConcurrentProcessesShareOneRefresh(t *testing.T) {
+	server, refreshes := rotatingTokenServer(t)
+	defer server.Close()
+
+	seed, dir := createTempTokenStore(t)
+	defer os.RemoveAll(dir)
+	expired := uint64(time.Now().Add(-time.Hour).Unix())
+	require.NoError(t, seed.SaveOAuth2TokenForApp("default", "alice", "at-0", "rt-0", expired))
+
+	procs := make([]*Auth, 8)
+	for i := range procs {
+		procs[i] = newProcessAuth(t, seed.FilePath, serverURL(server, "/token"))
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(procs))
+	for i, a := range procs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = a.GetValidOAuth2Token("alice")
+		}()
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), refreshes.Load(), "the rotated token must be reused, not refreshed again")
+}
+
+func TestForceRefreshReusesTokenRotatedByAnotherProcess(t *testing.T) {
+	server, refreshes := rotatingTokenServer(t)
+	defer server.Close()
+
+	seed, dir := createTempTokenStore(t)
+	defer os.RemoveAll(dir)
+	future := uint64(time.Now().Add(time.Hour).Unix())
+	require.NoError(t, seed.SaveOAuth2TokenForApp("default", "alice", "at-0", "rt-0", future))
+
+	stale := newProcessAuth(t, seed.FilePath, serverURL(server, "/token"))
+	other := newProcessAuth(t, seed.FilePath, serverURL(server, "/token"))
+
+	_, err := other.ForceRefreshOAuth2Token("alice")
+	require.NoError(t, err)
+
+	// The stale process gets a 401 for at-0; its forced refresh must pick up
+	// at-1 instead of spending the already-rotated rt-0.
+	tok, err := stale.ForceRefreshOAuth2Token("alice")
+	require.NoError(t, err)
+	assert.Equal(t, "at-1", tok)
+	assert.Equal(t, int32(1), refreshes.Load())
+}
+
+func TestLoginIfNeededUsesTokenFromAnotherProcess(t *testing.T) {
+	seed, dir := createTempTokenStore(t)
+	defer os.RemoveAll(dir)
+	require.NoError(t, seed.SetDefaultApp("default"))
+
+	waiting := newProcessAuth(t, seed.FilePath, "http://unused/token")
+
+	// While this process waited for the lock, another one finished the login.
+	future := uint64(time.Now().Add(time.Hour).Unix())
+	require.NoError(t, seed.SaveOAuth2TokenForApp("default", "alice", "at-other", "rt-other", future))
+
+	orig := openBrowserFunc
+	openBrowserFunc = func(string) error { t.Fatal("browser must not open"); return nil }
+	defer func() { openBrowserFunc = orig }()
+
+	tok, err := waiting.LoginIfNeeded("")
+	require.NoError(t, err)
+	assert.Equal(t, "at-other", tok)
 }

@@ -4,6 +4,10 @@ All user-visible bugs and enhancements should be recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- Several `xurl` processes sharing `~/.xurl` (e.g. one `xurl mcp` bridge per editor window) no longer invalidate each other's OAuth2 login. X rotates the refresh token on every refresh, and each process used to refresh its own in-memory copy, so all but one failed and `xurl mcp` fell back to opening the browser on start. On macOS, Linux and the BSDs, refreshes are now serialised with a lock file and always start from the latest token on disk.
+
 ## v1.3.4 - 2026-09-29
 
 ### Fixed

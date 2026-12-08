@@ -90,7 +90,7 @@ func newMCPBridgeWithIO(url string, a *auth.Auth, username string, in io.Reader,
 		url:        url,
 		auth:       a,
 		username:   username,
-		oauth2Flow: a.OAuth2Flow,
+		oauth2Flow: a.LoginIfNeeded,
 		// No client timeout: SSE responses and the server->client stream are
 		// long-lived; cancellation is driven by the request context instead.
 		httpClient:   &http.Client{},

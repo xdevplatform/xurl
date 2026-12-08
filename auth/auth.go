@@ -273,6 +273,11 @@ func (a *Auth) exchangeAndSave(attempt *oauth2Attempt, username, code string) (s
 	}
 
 	usernameStr, resolvedFromLookup := a.resolveStorageUsername(username, token.AccessToken)
+	// Another process may have rotated tokens while the browser was open; don't
+	// write its old ones back.
+	if err := a.TokenStore.Reload(); err != nil {
+		return "", xurlErrors.NewAuthError("TokenStorageError", err)
+	}
 	if err := a.saveOAuth2Token(usernameStr, token); err != nil {
 		return "", xurlErrors.NewAuthError("TokenStorageError", err)
 	}
@@ -434,18 +439,57 @@ func (a *Auth) ForceRefreshOAuth2Token(username string) (string, error) {
 }
 
 func (a *Auth) refreshOAuth2Token(username string, force bool) (string, error) {
+	_, cached := a.getOAuth2TokenRecord(username)
+	// Saves are atomic renames, so reading without the lock is safe, and a
+	// still-valid token needs neither the lock nor a writable ~/.xurl.
+	if !force && a.TokenStore.Reload() == nil {
+		if _, token := a.getOAuth2TokenRecord(username); oauth2TokenFresh(token) {
+			return token.OAuth2.AccessToken, nil
+		}
+	}
+	// Without a lock (e.g. a read-only ~/.xurl) refresh unserialised, as before.
+	if unlock, err := a.TokenStore.Lock(); err == nil {
+		defer unlock()
+	}
+	return a.refreshOAuth2TokenLocked(username, cached, force)
+}
+
+// LoginIfNeeded runs the browser flow unless, by the time this process holds
+// the store lock, another process has already produced a usable token. Bridges
+// started together therefore trigger one login between them, not one each.
+func (a *Auth) LoginIfNeeded(username string) (string, error) {
+	if unlock, err := a.TokenStore.Lock(); err == nil {
+		defer unlock()
+	}
+	if accessToken, err := a.refreshOAuth2TokenLocked(username, nil, false); err == nil {
+		return accessToken, nil
+	}
+	return a.OAuth2Flow(username)
+}
+
+func oauth2TokenFresh(token *store.Token) bool {
+	// Refresh slightly before the real expiry so a token handed to a caller
+	// does not expire in-flight (mirrors x/oauth2's expiryDelta).
+	return token != nil && token.OAuth2 != nil &&
+		uint64(time.Now().Unix())+oauth2ExpirySkewSeconds < token.OAuth2.ExpirationTime
+}
+
+// refreshOAuth2TokenLocked should be called with the store lock held. cached is
+// the token this process last used, if any.
+func (a *Auth) refreshOAuth2TokenLocked(username string, cached *store.Token, force bool) (string, error) {
+	if err := a.TokenStore.Reload(); err != nil {
+		return "", xurlErrors.NewAuthError("RefreshTokenError", err)
+	}
 	storedUsername, token := a.getOAuth2TokenRecord(username)
 	if token == nil || token.OAuth2 == nil {
 		return "", xurlErrors.NewAuthError("TokenNotFound", errors.New("oauth2 token not found"))
 	}
-
-	if !force {
-		currentTime := time.Now().Unix()
-		// Refresh slightly before the real expiry so a token handed to a caller
-		// does not expire in-flight (mirrors x/oauth2's expiryDelta).
-		if uint64(currentTime)+oauth2ExpirySkewSeconds < token.OAuth2.ExpirationTime {
-			return token.OAuth2.AccessToken, nil
-		}
+	// The token the server rejected was already replaced by another process.
+	if force && cached != nil && cached.OAuth2 != nil && cached.OAuth2.AccessToken != token.OAuth2.AccessToken {
+		force = false
+	}
+	if !force && oauth2TokenFresh(token) {
+		return token.OAuth2.AccessToken, nil
 	}
 
 	config := &oauth2.Config{
@@ -457,7 +501,10 @@ func (a *Auth) refreshOAuth2Token(username string, force bool) (string, error) {
 		},
 	}
 
-	tokenSource := config.TokenSource(context.Background(), &oauth2.Token{
+	// Bounded, since other xurl processes may be waiting on the lock.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tokenSource := config.TokenSource(ctx, &oauth2.Token{
 		RefreshToken: token.OAuth2.RefreshToken,
 	})
 
