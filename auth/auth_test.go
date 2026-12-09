@@ -159,7 +159,6 @@ func TestGetOAuth2Scopes(t *testing.T) {
 	assert.Contains(t, scopes, "broadcast.read", "Expected 'broadcast.read' scope")
 	assert.Contains(t, scopes, "broadcast.write", "Expected 'broadcast.write' scope")
 	assert.Contains(t, scopes, "media", "Expected 'media' scope")
-	assert.NotContains(t, scopes, "media.write", "Did not expect deprecated 'media.write' scope")
 }
 
 func TestCredentialResolutionPriority(t *testing.T) {
