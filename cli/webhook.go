@@ -33,13 +33,13 @@ func CreateWebhookCommand(authInstance *auth.Auth) *cobra.Command {
 	webhookCmd := &cobra.Command{
 		Use:   "webhook",
 		Short: "Manage webhooks for the X API",
-		Long:  `Manages X API webhooks. Currently supports starting a local server with an ngrok tunnel to handle CRC checks.`,
+		Long:  `Manages X API webhooks. Currently supports serving webhook requests directly through an ngrok tunnel, including CRC checks.`,
 	}
 
 	webhookStartCmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start a local webhook server with an ngrok tunnel",
-		Long:  `Starts a local HTTP server and an ngrok tunnel to listen for X API webhook events, including CRC checks. POST request bodies can be saved to a file using the -o flag. Use -q for quieter console logging of POST events. Use -P to pretty-print JSON POST bodies in the console.`,
+		Short: "Start a webhook receiver on an ngrok tunnel",
+		Long:  `Serves X API webhook events directly on an ngrok tunnel, including CRC checks. No local HTTP port is opened: --port only sets the forwarding label shown in ngrok's dashboard and API. Use the public ngrok URL for webhook registration and CRC testing. POST request bodies can be saved to a file using the -o flag. Use -q for quieter console logging of POST events. Use -P to pretty-print JSON POST bodies in the console.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			color.Cyan("Starting webhook server with ngrok...")
 
@@ -84,7 +84,7 @@ func CreateWebhookCommand(authInstance *auth.Auth) *cobra.Command {
 			}
 
 			forwardToAddr := fmt.Sprintf("localhost:%d", webhookPort)
-			color.Cyan("Configuring ngrok to forward to local port: %s", color.MagentaString("%d", webhookPort))
+			color.Cyan("Ngrok forwarding label (metadata only; no local listener): %s", color.MagentaString(forwardToAddr))
 
 			ngrokListener, err := ngrok.Listen(ctx,
 				config.HTTPEndpoint(
@@ -99,7 +99,7 @@ func CreateWebhookCommand(authInstance *auth.Auth) *cobra.Command {
 			defer ngrokListener.Close()
 
 			color.Green("Ngrok tunnel established!")
-			fmt.Printf("  Forwarding URL: %s -> %s\n", color.HiGreenString(ngrokListener.URL()), color.MagentaString(forwardToAddr))
+			fmt.Printf("  Public tunnel URL: %s\n", color.HiGreenString(ngrokListener.URL()))
 			color.Yellow("Use this URL for your X API webhook registration: %s/webhook", color.HiGreenString(ngrokListener.URL()))
 
 			mux := http.NewServeMux()
@@ -172,7 +172,7 @@ func CreateWebhookCommand(authInstance *auth.Auth) *cobra.Command {
 				}
 			})
 
-			color.Cyan("Starting local HTTP server to handle requests from ngrok tunnel (forwarded from %s)...", color.HiGreenString(ngrokListener.URL()))
+			color.Cyan("Serving webhook requests directly on the ngrok tunnel: %s/webhook", color.HiGreenString(ngrokListener.URL()))
 			if err := http.Serve(ngrokListener, mux); err != nil {
 				if err != http.ErrServerClosed {
 					color.Red("HTTP server error: %v", err)
@@ -185,7 +185,7 @@ func CreateWebhookCommand(authInstance *auth.Auth) *cobra.Command {
 		},
 	}
 
-	webhookStartCmd.Flags().IntVarP(&webhookPort, "port", "p", 8080, "Local port for the webhook server to listen on (ngrok will forward to this port)")
+	webhookStartCmd.Flags().IntVarP(&webhookPort, "port", "p", 8080, "Port in ngrok's forwarding label only; does not open a local listener")
 	webhookStartCmd.Flags().StringVarP(&outputFileName, "output", "o", "", "File to write incoming POST request bodies to")
 	webhookStartCmd.Flags().BoolVarP(&quietMode, "quiet", "q", false, "Enable quiet mode (logs only that a POST event was received, not the full body to console)")
 	webhookStartCmd.Flags().BoolVarP(&prettyMode, "pretty", "P", false, "Pretty-print JSON POST bodies in console output (ignored if -q is used)")
