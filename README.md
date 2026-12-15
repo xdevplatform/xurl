@@ -222,6 +222,15 @@ Custom HTTP method:
 xurl -X POST /2/tweets -d '{"text":"Hello world!"}'
 ```
 
+Safe retries with `Idempotency-Key` (supported on `POST /2/tweets`, `/2/users/:id/likes`, `/2/users/:id/retweets`, `/2/users/:id/bookmarks`, and `/2/lists`):
+```bash
+# Explicit key (reused across retries; 1-255 visible ASCII characters)
+xurl -X POST /2/tweets --idempotency-key post-2026-12-14-1 --retry 3 -d '{"text":"Hello world!"}'
+
+# Automatic UUIDv4 key when --retry > 0 on POST (reused across retry attempts)
+xurl post "Hello world!" --retry 3
+```
+
 Add headers:
 ```bash
 xurl -H "Content-Type: application/json" /2/tweets

@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,15 +24,67 @@ import (
 
 // RequestOptions contains common options for API requests
 type RequestOptions struct {
-	Method     string
-	Endpoint   string
-	Headers    []string
-	Data       string
-	AuthType   string
-	Username   string
-	Verbose    bool
-	Trace      bool
-	MaxRetries int
+	Method         string
+	Endpoint       string
+	Headers        []string
+	Data           string
+	AuthType       string
+	Username       string
+	Verbose        bool
+	Trace          bool
+	MaxRetries     int
+	IdempotencyKey string
+}
+
+const (
+	idempotencyKeyHeader       = "Idempotency-Key"
+	idempotencyConflictProblem = "https://api.x.com/2/problems/idempotency-conflict"
+	maxIdempotencyKeyLen       = 255
+)
+
+// ValidateIdempotencyKey checks that key is 1-255 visible ASCII characters
+// (0x21..0x7E), matching the X API gateway contract.
+func ValidateIdempotencyKey(key string) error {
+	if len(key) == 0 || len(key) > maxIdempotencyKeyLen {
+		return xurlErrors.NewError(
+			xurlErrors.ErrTypeHTTP,
+			fmt.Sprintf("invalid idempotency key: must be 1-%d visible ASCII characters", maxIdempotencyKeyLen),
+			nil,
+		)
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b < 0x21 || b > 0x7E {
+			return xurlErrors.NewError(
+				xurlErrors.ErrTypeHTTP,
+				fmt.Sprintf("invalid idempotency key: must be 1-%d visible ASCII characters", maxIdempotencyKeyLen),
+				nil,
+			)
+		}
+	}
+	return nil
+}
+
+// GenerateIdempotencyKey generates a random RFC 4122 UUIDv4 suitable for use as
+// an Idempotency-Key header value.
+func GenerateIdempotencyKey() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func hasHeader(headers []string, name string) bool {
+	for _, h := range headers {
+		parts := strings.SplitN(h, ":", 2)
+		if len(parts) == 2 && strings.EqualFold(strings.TrimSpace(parts[0]), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // MultipartOptions contains options specific to multipart requests
@@ -95,7 +148,7 @@ func (c *ApiClient) BuildRequest(requestOptions RequestOptions) (*http.Request, 
 		}
 	}
 
-	return c.buildBaseRequest(
+	req, err := c.buildBaseRequest(
 		requestOptions.Method,
 		requestOptions.Endpoint,
 		body,
@@ -105,6 +158,18 @@ func (c *ApiClient) BuildRequest(requestOptions RequestOptions) (*http.Request, 
 		requestOptions.Username,
 		requestOptions.Trace,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if requestOptions.IdempotencyKey != "" {
+		if err := ValidateIdempotencyKey(requestOptions.IdempotencyKey); err != nil {
+			return nil, err
+		}
+		if req.Header.Get(idempotencyKeyHeader) == "" {
+			req.Header.Set(idempotencyKeyHeader, requestOptions.IdempotencyKey)
+		}
+	}
+	return req, nil
 }
 
 // BuildMultipartRequest builds an HTTP request with multipart form data
@@ -162,9 +227,25 @@ func (c *ApiClient) BuildMultipartRequest(options MultipartOptions) (*http.Reque
 	)
 }
 
-// SendRequest sends an HTTP request, optionally retrying 429 and 503 responses
-// when options.MaxRetries > 0 using Retry-After / rate-limit reset headers.
+// SendRequest sends an HTTP request, optionally retrying 429, 503, and
+// in-flight 409 idempotency-conflict responses when options.MaxRetries > 0.
+// When MaxRetries > 0 on a POST request and no Idempotency-Key was provided, a
+// single UUIDv4 key is generated and reused across all retry attempts.
 func (c *ApiClient) SendRequest(options RequestOptions) (json.RawMessage, error) {
+	if options.IdempotencyKey != "" {
+		if err := ValidateIdempotencyKey(options.IdempotencyKey); err != nil {
+			return nil, err
+		}
+	} else if options.MaxRetries > 0 &&
+		strings.EqualFold(options.Method, "POST") &&
+		!hasHeader(options.Headers, idempotencyKeyHeader) {
+		key, err := GenerateIdempotencyKey()
+		if err != nil {
+			return nil, xurlErrors.NewHTTPError(fmt.Errorf("failed to generate idempotency key: %w", err))
+		}
+		options.IdempotencyKey = key
+	}
+
 	resp, err := c.doWithRetry(
 		c.client,
 		options.MaxRetries,
@@ -204,7 +285,7 @@ func (c *ApiClient) doWithRetry(
 			return nil, xurlErrors.NewHTTPError(err)
 		}
 
-		if attempt < maxRetries && isRetryableStatus(resp.StatusCode) {
+		if attempt < maxRetries && isRetryableResponse(resp) {
 			delay := retryDelay(resp, attempt, c.currentTime())
 			reqID := responseRequestID(resp)
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -255,6 +336,38 @@ func (c *ApiClient) sleepFor(d time.Duration) {
 
 func isRetryableStatus(statusCode int) bool {
 	return statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable
+}
+
+// isRetryableResponse returns true for 429, 503, and 409 responses whose
+// RFC 7807 Problem `type` is `idempotency-conflict` (concurrent duplicate still
+// in flight). For non-retryable 409s, the response body is restored intact.
+func isRetryableResponse(resp *http.Response) bool {
+	if isRetryableStatus(resp.StatusCode) {
+		return true
+	}
+	if resp.StatusCode != http.StatusConflict || resp.Body == nil {
+		return false
+	}
+	const maxInspectBytes = 64 * 1024
+	prefix, err := io.ReadAll(io.LimitReader(resp.Body, maxInspectBytes))
+	origBody := resp.Body
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
+		Closer: origBody,
+	}
+	if err != nil {
+		return false
+	}
+	var problem struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(prefix, &problem) != nil {
+		return false
+	}
+	return problem.Type == idempotencyConflictProblem
 }
 
 // retryDelay computes how long to wait before retrying a 429/503 response:

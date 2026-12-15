@@ -74,6 +74,7 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 			forceStream, _ := cmd.Flags().GetBool("stream")
 			mediaFile, _ := cmd.Flags().GetString("file")
 			maxRetries, _ := cmd.Flags().GetInt("retry")
+			idempotencyKey, _ := cmd.Flags().GetString("idempotency-key")
 
 			if len(args) == 0 {
 				fmt.Fprintln(os.Stderr, "No URL provided")
@@ -87,15 +88,16 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 			client := api.NewApiClient(cfg, a)
 
 			requestOptions := api.RequestOptions{
-				Method:     method,
-				Endpoint:   url,
-				Headers:    headers,
-				Data:       data,
-				AuthType:   authType,
-				Username:   username,
-				Verbose:    verbose,
-				Trace:      trace,
-				MaxRetries: maxRetries,
+				Method:         method,
+				Endpoint:       url,
+				Headers:        headers,
+				Data:           data,
+				AuthType:       authType,
+				Username:       username,
+				Verbose:        verbose,
+				Trace:          trace,
+				MaxRetries:     maxRetries,
+				IdempotencyKey: idempotencyKey,
 			}
 			err := api.HandleRequest(requestOptions, forceStream, mediaFile, client)
 			if err != nil {
@@ -117,7 +119,8 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 	rootCmd.Flags().BoolP("trace", "t", false, "Add trace header to request")
 	rootCmd.Flags().BoolP("stream", "s", false, "Force streaming mode for non-streaming endpoints")
 	rootCmd.Flags().StringP("file", "F", "", "File to upload (for multipart requests)")
-	rootCmd.Flags().Int("retry", 0, "Retry 429/503 responses up to N times, honoring Retry-After and rate-limit reset headers")
+	rootCmd.Flags().Int("retry", 0, "Retry 429/503 and in-flight 409 idempotency-conflict responses up to N times, honoring Retry-After and rate-limit reset headers")
+	rootCmd.Flags().String("idempotency-key", "", "Idempotency-Key header for safe POST retries (1-255 visible ASCII chars; auto-generated when --retry > 0 on POST)")
 
 	// Organise subcommands into scannable help sections.
 	rootCmd.AddGroup(

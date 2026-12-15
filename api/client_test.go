@@ -693,3 +693,188 @@ func TestSendRequestRetriesWithRetryAfterAndSurfacesRequestID(t *testing.T) {
 		assert.Equal(t, 15*time.Second, retryDelay(dateResp, 0, nowWithNanos))
 	})
 }
+
+func TestIdempotencyKeySupport(t *testing.T) {
+	t.Run("ValidateIdempotencyKey accepts valid keys and rejects invalid ones", func(t *testing.T) {
+		require.NoError(t, ValidateIdempotencyKey("a"))
+		require.NoError(t, ValidateIdempotencyKey("post-123_abc:v1!~"))
+		require.NoError(t, ValidateIdempotencyKey(strings.Repeat("k", 255)))
+
+		require.Error(t, ValidateIdempotencyKey(""))
+		require.Error(t, ValidateIdempotencyKey(strings.Repeat("k", 256)))
+		require.Error(t, ValidateIdempotencyKey("has space"))
+		require.Error(t, ValidateIdempotencyKey("has\nnewline"))
+		require.Error(t, ValidateIdempotencyKey("non-ascii-é"))
+	})
+
+	t.Run("sends explicit Idempotency-Key and reuses it across 503 retries", func(t *testing.T) {
+		var seenKeys []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenKeys = append(seenKeys, r.Header.Get("Idempotency-Key"))
+			if len(seenKeys) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"title":"Service Unavailable","status":503}`))
+				return
+			}
+			w.Header().Set("Idempotency-Replayed", "true")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"id":"post-1"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		client.sleep = func(time.Duration) {}
+
+		res, err := client.SendRequest(RequestOptions{
+			Method:         "POST",
+			Endpoint:       "/2/tweets",
+			Data:           `{"text":"hello"}`,
+			MaxRetries:     2,
+			IdempotencyKey: "req-abc-123",
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"data":{"id":"post-1"}}`, string(res))
+		assert.Equal(t, []string{"req-abc-123", "req-abc-123"}, seenKeys)
+	})
+
+	t.Run("auto-generates one UUIDv4 Idempotency-Key on retried POST and reuses it", func(t *testing.T) {
+		var seenKeys []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenKeys = append(seenKeys, r.Header.Get("Idempotency-Key"))
+			if len(seenKeys) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"id":"post-2"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		client.sleep = func(time.Duration) {}
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:     "POST",
+			Endpoint:   "/2/tweets",
+			Data:       `{"text":"hello"}`,
+			MaxRetries: 2,
+		})
+		require.NoError(t, err)
+		require.Len(t, seenKeys, 2)
+		assert.NotEmpty(t, seenKeys[0])
+		assert.Len(t, seenKeys[0], 36)
+		assert.Equal(t, seenKeys[0], seenKeys[1])
+		require.NoError(t, ValidateIdempotencyKey(seenKeys[0]))
+	})
+
+	t.Run("does not auto-generate Idempotency-Key on GET or when MaxRetries is 0 or header is explicit", func(t *testing.T) {
+		var seenKeys []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenKeys = append(seenKeys, r.Header.Get("Idempotency-Key"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+
+		_, err := client.SendRequest(RequestOptions{Method: "GET", Endpoint: "/2/users/me", MaxRetries: 2})
+		require.NoError(t, err)
+		_, err = client.SendRequest(RequestOptions{Method: "POST", Endpoint: "/2/tweets", Data: `{"text":"hi"}`, MaxRetries: 0})
+		require.NoError(t, err)
+		_, err = client.SendRequest(RequestOptions{
+			Method:     "POST",
+			Endpoint:   "/2/tweets",
+			Data:       `{"text":"hi"}`,
+			Headers:    []string{"Idempotency-Key: manual-header-key"},
+			MaxRetries: 2,
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"", "", "manual-header-key"}, seenKeys)
+	})
+
+	t.Run("retries 409 idempotency-conflict honoring Retry-After", func(t *testing.T) {
+		var calls atomic.Int32
+		var sleeps []time.Duration
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"type":"https://api.x.com/2/problems/idempotency-conflict","title":"Idempotency Conflict","status":409}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"id":"post-3"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+
+		res, err := client.SendRequest(RequestOptions{
+			Method:         "POST",
+			Endpoint:       "/2/tweets",
+			Data:           `{"text":"hi"}`,
+			IdempotencyKey: "in-flight-key",
+			MaxRetries:     2,
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"data":{"id":"post-3"}}`, string(res))
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{2 * time.Second}, sleeps)
+	})
+
+	t.Run("does not retry 409 idempotency-response-unavailable and preserves error body", func(t *testing.T) {
+		var calls atomic.Int32
+		const body = `{"type":"https://api.x.com/2/problems/idempotency-response-unavailable","title":"Idempotency Response Unavailable","status":409}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(body))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		client.sleep = func(time.Duration) {}
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:         "POST",
+			Endpoint:       "/2/tweets",
+			Data:           `{"text":"hi"}`,
+			IdempotencyKey: "unreplayable-key",
+			MaxRetries:     3,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.JSONEq(t, body, err.Error())
+	})
+
+	t.Run("rejects invalid Idempotency-Key before making network calls", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:         "POST",
+			Endpoint:       "/2/tweets",
+			IdempotencyKey: "invalid key with spaces",
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(0), calls.Load())
+	})
+}
