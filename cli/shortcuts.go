@@ -23,12 +23,16 @@ func baseOpts(cmd *cobra.Command) api.RequestOptions {
 	username, _ := cmd.Flags().GetString("username")
 	verbose, _ := cmd.Flags().GetBool("verbose")
 	trace, _ := cmd.Flags().GetBool("trace")
+	maxRetries, _ := cmd.Flags().GetInt("retry")
+	idempotencyKey, _ := cmd.Flags().GetString("idempotency-key")
 
 	return api.RequestOptions{
-		AuthType: authType,
-		Username: username,
-		Verbose:  verbose,
-		Trace:    trace,
+		AuthType:       authType,
+		Username:       username,
+		Verbose:        verbose,
+		Trace:          trace,
+		MaxRetries:     maxRetries,
+		IdempotencyKey: idempotencyKey,
 	}
 }
 
@@ -58,15 +62,17 @@ func printResult(resp json.RawMessage, err error) {
 
 // resolveMyUserID calls /2/users/me and returns the authenticated user's ID.
 func resolveMyUserID(client api.Client, opts api.RequestOptions) (string, error) {
-	if opts.Username != "" {
-		userID, err := resolveUserID(client, opts.Username, opts)
+	lookupOpts := opts
+	lookupOpts.IdempotencyKey = ""
+	if lookupOpts.Username != "" {
+		userID, err := resolveUserID(client, lookupOpts.Username, lookupOpts)
 		if err != nil {
-			return "", fmt.Errorf("could not resolve your user ID from --username %q: %w", opts.Username, err)
+			return "", fmt.Errorf("could not resolve your user ID from --username %q: %w", lookupOpts.Username, err)
 		}
 		return userID, nil
 	}
 
-	resp, err := api.GetMe(client, opts)
+	resp, err := api.GetMe(client, lookupOpts)
 	if err != nil {
 		return "", fmt.Errorf("could not resolve your user ID (are you authenticated? try --username if /2/users/me is unavailable): %w", err)
 	}
@@ -86,7 +92,9 @@ func resolveMyUserID(client api.Client, opts api.RequestOptions) (string, error)
 
 // resolveUserID looks up a username and returns its user ID.
 func resolveUserID(client api.Client, username string, opts api.RequestOptions) (string, error) {
-	resp, err := api.LookupUser(client, username, opts)
+	lookupOpts := opts
+	lookupOpts.IdempotencyKey = ""
+	resp, err := api.LookupUser(client, username, lookupOpts)
 	if err != nil {
 		return "", fmt.Errorf("could not look up user @%s: %w", username, err)
 	}
@@ -104,12 +112,14 @@ func resolveUserID(client api.Client, username string, opts api.RequestOptions) 
 	return user.Data.ID, nil
 }
 
-// addCommonFlags adds --auth, --username, --verbose, --trace to a command.
+// addCommonFlags adds --auth, --username, --verbose, --trace, --retry, and --idempotency-key to a command.
 func addCommonFlags(cmd *cobra.Command) {
 	cmd.Flags().String("auth", "", "Authentication type (oauth1, oauth2, app)")
 	cmd.Flags().StringP("username", "u", "", "OAuth2 username to act as")
 	cmd.Flags().BoolP("verbose", "v", false, "Print verbose request/response info")
 	cmd.Flags().BoolP("trace", "t", false, "Add X-B3-Flags trace header")
+	cmd.Flags().Int("retry", 0, "Retry 429/503 and in-flight 409 idempotency-conflict responses up to N times")
+	cmd.Flags().String("idempotency-key", "", "Idempotency-Key header for safe POST retries (1-255 visible ASCII chars)")
 }
 
 // -----------------------------------------------------------------

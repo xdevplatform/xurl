@@ -61,3 +61,16 @@ func TestResolveMyUserIDReturnsHelpfulErrorWhenGetMeFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "try --username")
 }
+
+func TestResolveMyUserIDStripsIdempotencyKeyFromLookup(t *testing.T) {
+	client := fakeClient{
+		sendRequest: func(options api.RequestOptions) (json.RawMessage, error) {
+			assert.Empty(t, options.IdempotencyKey)
+			return json.RawMessage(`{"data":{"id":"42"}}`), nil
+		},
+	}
+
+	userID, err := resolveMyUserID(client, api.RequestOptions{IdempotencyKey: "post-key-1"})
+	require.NoError(t, err)
+	assert.Equal(t, "42", userID)
+}
