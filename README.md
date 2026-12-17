@@ -312,7 +312,7 @@ All diagnostics are written to stderr so stdout stays a clean JSON-RPC channel.
 
 1.  **Start the webhook receiver on an ngrok tunnel:**
 
-    Run the `webhook start` command. It serves webhook requests directly on the ngrok tunnel; it does not bind a local HTTP port. You will be prompted for your ngrok authtoken if it's not already configured via the `NGROK_AUTHTOKEN` environment variable.
+    Run the `webhook start` command. It serves webhook requests directly on the ngrok tunnel; it does not bind a local HTTP port. The command prompts for your ngrok authtoken. Leave the prompt empty to use the `NGROK_AUTHTOKEN` environment variable.
 
     ```bash
     xurl webhook start
