@@ -4,6 +4,10 @@ All user-visible bugs and enhancements should be recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- Webhook help, startup messages and setup instructions now describe direct ngrok tunnel serving. `--port` only sets ngrok's forwarding-label metadata; it does not open a local HTTP listener.
+
 ## v1.3.4 - 2026-09-29
 
 ### Fixed
