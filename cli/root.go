@@ -73,6 +73,7 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 			trace, _ := cmd.Flags().GetBool("trace")
 			forceStream, _ := cmd.Flags().GetBool("stream")
 			mediaFile, _ := cmd.Flags().GetString("file")
+			maxRetries, _ := cmd.Flags().GetInt("retry")
 
 			if len(args) == 0 {
 				fmt.Fprintln(os.Stderr, "No URL provided")
@@ -86,14 +87,15 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 			client := api.NewApiClient(cfg, a)
 
 			requestOptions := api.RequestOptions{
-				Method:   method,
-				Endpoint: url,
-				Headers:  headers,
-				Data:     data,
-				AuthType: authType,
-				Username: username,
-				Verbose:  verbose,
-				Trace:    trace,
+				Method:     method,
+				Endpoint:   url,
+				Headers:    headers,
+				Data:       data,
+				AuthType:   authType,
+				Username:   username,
+				Verbose:    verbose,
+				Trace:      trace,
+				MaxRetries: maxRetries,
 			}
 			err := api.HandleRequest(requestOptions, forceStream, mediaFile, client)
 			if err != nil {
@@ -115,6 +117,7 @@ Commands are grouped by purpose below. Run 'xurl <command> --help' for details.`
 	rootCmd.Flags().BoolP("trace", "t", false, "Add trace header to request")
 	rootCmd.Flags().BoolP("stream", "s", false, "Force streaming mode for non-streaming endpoints")
 	rootCmd.Flags().StringP("file", "F", "", "File to upload (for multipart requests)")
+	rootCmd.Flags().Int("retry", 0, "Retry 429/503 responses up to N times, honoring Retry-After and rate-limit reset headers")
 
 	// Organise subcommands into scannable help sections.
 	rootCmd.AddGroup(

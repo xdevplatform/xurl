@@ -2,12 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xdevplatform/xurl/auth"
 	"github.com/xdevplatform/xurl/config"
@@ -455,4 +459,237 @@ func TestExplicitUsernameDoesNotDowngradeToAppOnly(t *testing.T) {
 	_, err := client.getAuthHeader("GET", "https://api.x.com/2/users/me", "", "alice")
 	require.Error(t, err, "explicit user with a failed token must not downgrade to app-only")
 	assert.False(t, xurlErrors.IsAPIError(err) && err.Error() == "", "should surface the refresh error")
+}
+
+func TestSendRequestRetriesWithRetryAfterAndSurfacesRequestID(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("retries 429 honoring Retry-After seconds and succeeds", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("X-Request-Id", "abcdef0123456789")
+			if n == 1 {
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"id":"1"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		res, err := client.SendRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/1",
+			MaxRetries: 2,
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"data":{"id":"1"}}`, string(res))
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{7 * time.Second}, sleeps)
+	})
+
+	t.Run("retries 429 using X-Rate-Limit-Reset when Retry-After is absent", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("X-Rate-Limit-Reset", "1796126415") // fixedNow + 15s
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/1",
+			MaxRetries: 1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []time.Duration{15 * time.Second}, sleeps)
+	})
+
+	t.Run("does not retry 400 and preserves X-Request-Id on API error", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("X-Request-Id", "feedface12345678")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"title":"Invalid Request","status":400}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		client.sleep = func(time.Duration) { t.Fatal("should not sleep on 400") }
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/1",
+			MaxRetries: 3,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load())
+		var apiErr *xurlErrors.Error
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, 400, apiErr.StatusCode)
+		assert.Equal(t, "feedface12345678", apiErr.RequestID)
+	})
+
+	t.Run("retries 503 with exponential backoff and stops after MaxRetries", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("X-Transaction-Id", "tx-fallback-id")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"title":"Service Unavailable","status":503}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		_, err := client.SendRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/1",
+			MaxRetries: 2,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(3), calls.Load())
+		assert.Equal(t, []time.Duration{1 * time.Second, 2 * time.Second}, sleeps)
+		var apiErr *xurlErrors.Error
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, "tx-fallback-id", apiErr.RequestID)
+	})
+
+	t.Run("StreamRequest retries 429 using Retry-After before streaming", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "4")
+				w.Header().Set("X-Request-Id", "stream-429-id")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{\"data\":{\"id\":\"1\"}}\n"))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		err := client.StreamRequest(RequestOptions{
+			Method:     "GET",
+			Endpoint:   "/2/tweets/search/stream",
+			MaxRetries: 2,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{4 * time.Second}, sleeps)
+	})
+
+	t.Run("SendMultipartRequest retries 429 and rebuilds multipart body", func(t *testing.T) {
+		var calls atomic.Int32
+		var receivedBodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.ParseMultipartForm(1024))
+			f, _, err := r.FormFile("media")
+			require.NoError(t, err)
+			data, err := io.ReadAll(f)
+			f.Close()
+			require.NoError(t, err)
+			receivedBodies = append(receivedBodies, string(data))
+
+			if calls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"Too Many Requests","status":429}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":{"id":"media-1"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewApiClient(&config.Config{APIBaseURL: srv.URL}, nil)
+		client.allowUnauthenticated = true
+		var sleeps []time.Duration
+		client.sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		client.now = func() time.Time { return fixedNow }
+
+		res, err := client.SendMultipartRequest(MultipartOptions{
+			RequestOptions: RequestOptions{
+				Method:     "POST",
+				Endpoint:   "/2/media/upload/123/append",
+				MaxRetries: 2,
+			},
+			FormFields: map[string]string{"segment_index": "0"},
+			FileField:  "media",
+			FileName:   "chunk.bin",
+			FileData:   []byte("payload-bytes"),
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"data":{"id":"media-1"}}`, string(res))
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, []time.Duration{3 * time.Second}, sleeps)
+		assert.Equal(t, []string{"payload-bytes", "payload-bytes"}, receivedBodies)
+	})
+
+	t.Run("prefers exhausted 24-hour reset window over non-exhausted 15-minute window", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		// 15-minute window still has quota remaining; 24-hour user window is exhausted.
+		resp.Header.Set("X-Rate-Limit-Remaining", "80")
+		resp.Header.Set("X-Rate-Limit-Reset", strconv.FormatInt(fixedNow.Add(15*time.Second).Unix(), 10))
+		resp.Header.Set("X-User-Limit-24hour-Remaining", "0")
+		resp.Header.Set("X-User-Limit-24hour-Reset", strconv.FormatInt(fixedNow.Add(time.Hour).Unix(), 10))
+
+		delay := retryDelay(resp, 0, fixedNow)
+		assert.Equal(t, time.Hour, delay)
+	})
+
+	t.Run("rounds sub-second reset waits up so retries never fire early", func(t *testing.T) {
+		nowWithNanos := fixedNow.Add(600 * time.Millisecond) // 14.4s before fixedNow + 15s
+
+		resetResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		resetResp.Header.Set("X-Rate-Limit-Reset", strconv.FormatInt(fixedNow.Add(15*time.Second).Unix(), 10))
+		assert.Equal(t, 15*time.Second, retryDelay(resetResp, 0, nowWithNanos))
+
+		dateResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+		}
+		dateResp.Header.Set("Retry-After", fixedNow.Add(15*time.Second).Format(http.TimeFormat))
+		assert.Equal(t, 15*time.Second, retryDelay(dateResp, 0, nowWithNanos))
+	})
 }
