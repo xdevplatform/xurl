@@ -699,7 +699,7 @@ func getOAuth2Scopes() []string {
 		"mute.write",
 		"like.write",
 		"list.write",
-		"media.write",
+		"media",
 		"dm.write",
 		"broadcast.write",
 	}
