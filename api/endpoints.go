@@ -24,6 +24,9 @@ func IsStreamingEndpoint(endpoint string) bool {
 		if len(parsedURL) >= 4 {
 			path = "/" + parsedURL[3]
 		}
+	} else if !strings.HasPrefix(path, "/") {
+		// Match buildBaseRequest for relative paths.
+		path = "/" + path
 	}
 
 	// Remove query parameters if present
