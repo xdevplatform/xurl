@@ -21,6 +21,11 @@ func TestIsStreamingEndpoint(t *testing.T) {
 		{"/2/tweets/firehose/stream/lang/ko", true},
 		{"/2/tweets/firehose/stream/lang/pt", true},
 
+		// The request builder accepts paths with or without a leading slash.
+		{"2/tweets/search/stream", true},
+		{"2/tweets/sample/stream/?tweet.fields=id", true},
+		{"2/tweets/search/stream/rules", false},
+
 		// Test with trailing slash
 		{"/2/tweets/search/stream/", true},
 

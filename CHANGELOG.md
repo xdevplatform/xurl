@@ -4,6 +4,10 @@ All user-visible bugs and enhancements should be recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- Streaming endpoints such as `2/tweets/search/stream` now stream automatically even when the leading slash is omitted.
+
 ## v1.3.4 - 2026-09-29
 
 ### Fixed
