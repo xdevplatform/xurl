@@ -4,6 +4,10 @@ All user-visible bugs and enhancements should be recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- JSON response formatting preserves spaces after colons inside array strings and object keys.
+
 ## v1.3.4 - 2026-09-29
 
 ### Fixed

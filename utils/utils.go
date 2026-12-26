@@ -3,6 +3,7 @@ package utils
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/fatih/color"
@@ -14,6 +15,10 @@ var numberColor = color.New(color.FgYellow)
 var boolColor = color.New(color.FgMagenta)
 var nullColor = color.New(color.FgRed)
 var structureColor = color.New(color.FgWhite, color.Bold)
+
+// MarshalIndent puts each object key on its own line. Only a colon
+// after the closing quote separates the key from its value.
+var objectKey = regexp.MustCompile(`^\s*"(?:[^"\\]|\\.)*":`)
 
 // colorizeAndPrintJSON prints JSON with syntax highlighting
 func colorizeAndPrintJSON(jsonStr string) {
@@ -29,18 +34,15 @@ func colorizeAndPrintJSON(jsonStr string) {
 			continue
 		}
 
-		if strings.Contains(line, ":") {
-			parts := strings.SplitN(line, ":", 2)
-			key := parts[0]
-			value := strings.TrimSpace(parts[1])
-
-			keyColor.Print(key)
-			fmt.Print(":")
+		if prefix := objectKey.FindString(line); prefix != "" {
+			keyColor.Print(prefix[:len(prefix)-1])
+			fmt.Fprint(color.Output, ":")
+			value := strings.TrimSpace(line[len(prefix):])
 
 			if strings.HasSuffix(value, "{") || strings.HasSuffix(value, "[") {
 				valueWithoutBracket := strings.TrimSuffix(strings.TrimSuffix(value, "{"), "[")
 				if valueWithoutBracket != "" {
-					fmt.Print(valueWithoutBracket)
+					fmt.Fprint(color.Output, valueWithoutBracket)
 				}
 				structureColor.Println(value[len(valueWithoutBracket):])
 				continue
