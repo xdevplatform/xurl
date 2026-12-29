@@ -84,7 +84,7 @@ func (c *ApiClient) BuildRequest(requestOptions RequestOptions) (*http.Request, 
 	var body io.Reader
 	contentType := ""
 
-	if requestOptions.Data != "" && (httpMethod == "POST" || httpMethod == "PUT" || httpMethod == "PATCH") {
+	if requestOptions.Data != "" && (httpMethod == "POST" || httpMethod == "PUT" || httpMethod == "PATCH" || httpMethod == "DELETE") {
 		body = bytes.NewBufferString(requestOptions.Data)
 
 		var js json.RawMessage
