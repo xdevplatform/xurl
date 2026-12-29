@@ -4,6 +4,10 @@ All user-visible bugs and enhancements should be recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- `xurl -X DELETE ... -d` now sends the request body. It was dropped without a message, so endpoints that need one, such as `DELETE /2/media/subtitles` and `DELETE /2/connections`, received an empty request.
+
 ## v1.3.4 - 2026-09-29
 
 ### Fixed

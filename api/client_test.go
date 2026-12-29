@@ -181,6 +181,43 @@ func TestBuildRequest(t *testing.T) {
 	}
 }
 
+func TestBuildRequestBody(t *testing.T) {
+	authMock, tempDir := createMockAuth(t)
+	defer os.RemoveAll(tempDir)
+	client := NewApiClient(&config.Config{APIBaseURL: "https://api.x.com"}, authMock)
+
+	// Some DELETE endpoints, such as /2/media/subtitles, require a body too.
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			data := `{"id":"1","media_category":"tweet_video","language_code":"en"}`
+			req, err := client.BuildRequest(RequestOptions{
+				Method:   method,
+				Endpoint: "/2/media/subtitles",
+				Headers:  []string{"Authorization: Bearer test-token"},
+				Data:     data,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, req.Body, "the request should have a body")
+
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			assert.Equal(t, data, string(body))
+			assert.Equal(t, "application/json", req.Header.Get("Content-Type"))
+		})
+	}
+
+	t.Run("DELETE without data", func(t *testing.T) {
+		req, err := client.BuildRequest(RequestOptions{
+			Method:   "DELETE",
+			Endpoint: "/2/tweets/1",
+			Headers:  []string{"Authorization: Bearer test-token"},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, req.Body)
+		assert.Empty(t, req.Header.Get("Content-Type"))
+	})
+}
+
 func TestSendRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/2/users/me" {
