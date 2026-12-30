@@ -9,7 +9,7 @@ require (
 	github.com/spf13/cobra v1.8.0
 	github.com/stretchr/testify v1.10.0
 	github.com/tidwall/pretty v1.2.1
-	github.com/xdevplatform/chat-xdk/go/chatxdk v0.4.1
+	github.com/xdevplatform/chat-xdk/go/chatxdk v0.8.4
 	golang.ngrok.com/ngrok v1.13.0
 	golang.org/x/oauth2 v0.18.0
 	golang.org/x/term v0.25.0
