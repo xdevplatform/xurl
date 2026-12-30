@@ -245,6 +245,7 @@ type ChatSendBody struct {
 	EncodedMessageCreateEvent    string `json:"encoded_message_create_event"`
 	EncodedMessageEventSignature string `json:"encoded_message_event_signature"`
 	ConversationToken            string `json:"conversation_token,omitempty"`
+	XdkVersion                   string `json:"xdk_version,omitempty"`
 }
 
 // SendChatMessage posts an encrypted message produced by chat-xdk.

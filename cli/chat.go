@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -508,10 +509,10 @@ func (s *chatSession) unlock() error {
 	if version == "" {
 		version = "1"
 	}
-	if err := s.chat.ImportKeysWithVersion(raw, version); err != nil {
+	if err := s.chat.ImportKeys(chatxdk.ImportKeysParams{Keys: raw, SigningKeyVersion: version}); err != nil {
 		return fmt.Errorf("failed to import chat keys: %w", err)
 	}
-	if err := s.chat.SetIdentity(s.userID, version); err != nil {
+	if err := s.chat.SetIdentity(chatxdk.SetIdentityParams{UserID: s.userID, SigningKeyVersion: version}); err != nil {
 		return fmt.Errorf("failed to set chat identity: %w", err)
 	}
 	return nil
@@ -600,7 +601,10 @@ func (s *chatSession) restoreKeys(pin string) error {
 	}
 
 	fmt.Println("Recovering keys from Juicebox...")
-	if err := s.chat.Unlock([]byte(pin), juiceboxCfg); err != nil {
+	if err := s.chat.UpdateConfig(juiceboxCfg); err != nil {
+		return fmt.Errorf("invalid Juicebox configuration: %w", err)
+	}
+	if err := s.chat.Unlock([]byte(pin)); err != nil {
 		return fmt.Errorf("Juicebox recovery failed (wrong PIN?): %w", err)
 	}
 
@@ -631,7 +635,7 @@ func (s *chatSession) importKeys(blob string) error {
 	if err != nil {
 		return fmt.Errorf("the key blob is not valid base64: %w", err)
 	}
-	if err := s.chat.ImportKeys(raw); err != nil {
+	if err := s.chat.ImportKeys(chatxdk.ImportKeysParams{Keys: raw}); err != nil {
 		return fmt.Errorf("failed to import the key blob: %w", err)
 	}
 
@@ -1012,7 +1016,7 @@ func (s *chatSession) loadBacklog(conversationID string, maxResults int, paginat
 			eventsB64 = append(eventsB64, e.EncodedEvent)
 		}
 	}
-	result, err := s.chat.DecryptEvents(eventsB64, nil)
+	result, err := s.chat.DecryptEvents(chatxdk.DecryptEventsParams{Events: eventsB64})
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("failed to decrypt events: %w", err)
 	}
@@ -1023,7 +1027,7 @@ func (s *chatSession) loadBacklog(conversationID string, maxResults int, paginat
 // retryWithExtractedKeys retries batch-decrypt failures with the session's
 // ECIES-extracted conversation keys (adoptKeyEvents' fallback for key
 // changes whose signers are no longer resolvable). Successfully retried
-// events move from result.Errors into result.Messages.
+// events move from result.Errors into result.Events.
 func (s *chatSession) retryWithExtractedKeys(result *chatxdk.DecryptEventsResult, eventsB64 []string) {
 	if len(result.Errors) == 0 || len(s.convKeys) == 0 {
 		return
@@ -1033,11 +1037,14 @@ func (s *chatSession) retryWithExtractedKeys(result *chatxdk.DecryptEventsResult
 		if err != nil || idx < 0 || idx >= len(eventsB64) {
 			continue
 		}
-		event, err := s.chat.DecryptEvent(eventsB64[idx], s.convKeys, nil)
+		event, err := s.chat.DecryptEvent(chatxdk.DecryptEventParams{
+			EventB64:         eventsB64[idx],
+			ConversationKeys: s.convKeys,
+		})
 		if err != nil {
 			continue
 		}
-		result.Messages = append(result.Messages, chatxdk.DecryptedEventMessage{
+		result.Events = append(result.Events, chatxdk.DecryptedEvent{
 			Event:       *event,
 			OriginalB64: eventsB64[idx],
 		})
@@ -1057,7 +1064,7 @@ func (s *chatSession) adoptKeyEvents(keyEvents []string) {
 	if len(keyEvents) == 0 {
 		return
 	}
-	if _, err := s.chat.DecryptEvents(keyEvents, nil); err != nil {
+	if _, err := s.chat.DecryptEvents(chatxdk.DecryptEventsParams{Events: keyEvents}); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not adopt conversation keys: %v\n", err)
 	}
 	bundle, err := s.chat.ExtractConversationKeys(keyEvents)
@@ -1082,9 +1089,9 @@ func (s *chatSession) readConversation(conversationID string, maxResults int, as
 	}
 
 	// Print oldest-first for reading, ordering by event timestamp.
-	messages := make([]*chatxdk.Event, 0, len(result.Messages))
-	for i := range result.Messages {
-		messages = append(messages, &result.Messages[i].Event)
+	messages := make([]*chatxdk.Event, 0, len(result.Events))
+	for i := range result.Events {
+		messages = append(messages, &result.Events[i].Event)
 	}
 	sort.SliceStable(messages, func(i, j int) bool {
 		return eventTimestamp(messages[i]) < eventTimestamp(messages[j])
@@ -1148,9 +1155,9 @@ func (s *chatSession) listen(conversationID string, interval time.Duration, mark
 
 	fmt.Printf("Listening on %s (polling every %s, Ctrl-C to stop)...\n", conversationID, interval)
 	// Show a little context: the last few messages, oldest first.
-	context := make([]*chatxdk.Event, 0, len(result.Messages))
-	for i := range result.Messages {
-		context = append(context, &result.Messages[i].Event)
+	context := make([]*chatxdk.Event, 0, len(result.Events))
+	for i := range result.Events {
+		context = append(context, &result.Events[i].Event)
 	}
 	sort.SliceStable(context, func(i, j int) bool {
 		return eventTimestamp(context[i]) < eventTimestamp(context[j])
@@ -1193,10 +1200,13 @@ func (s *chatSession) listen(conversationID string, interval time.Duration, mark
 		}
 		for i := len(fresh) - 1; i >= 0; i-- {
 			item := fresh[i]
-			event, err := s.chat.DecryptEvent(item.EncodedEvent, nil, nil)
+			event, err := s.chat.DecryptEvent(chatxdk.DecryptEventParams{EventB64: item.EncodedEvent})
 			if err != nil && len(s.convKeys) > 0 {
 				// Retry with the ECIES-extracted keys (see adoptKeyEvents).
-				event, err = s.chat.DecryptEvent(item.EncodedEvent, s.convKeys, nil)
+				event, err = s.chat.DecryptEvent(chatxdk.DecryptEventParams{
+					EventB64:         item.EncodedEvent,
+					ConversationKeys: s.convKeys,
+				})
 			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "warning: could not decrypt event %s: %v\n", item.ID, err)
@@ -1206,7 +1216,7 @@ func (s *chatSession) listen(conversationID string, interval time.Duration, mark
 				// Only the batch path adopts keys into the SDK's cache;
 				// replay the key change through it so a rotated key becomes
 				// the sending key.
-				if _, err := s.chat.DecryptEvents([]string{item.EncodedEvent}, nil); err != nil {
+				if _, err := s.chat.DecryptEvents(chatxdk.DecryptEventsParams{Events: []string{item.EncodedEvent}}); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: could not adopt rotated key: %v\n", err)
 				}
 			}
@@ -1367,7 +1377,7 @@ func (s *chatSession) sendMessage(conversationID, text string, sopts sendOptions
 		}
 	}
 	if result != nil {
-		for _, m := range result.Messages {
+		for _, m := range result.Events {
 			if msg := m.Event.AsMessage(); msg != nil && msg.ConversationID != nil && *msg.ConversationID != "" {
 				signConvID = *msg.ConversationID
 				break
@@ -1394,13 +1404,18 @@ func (s *chatSession) sendMessage(conversationID, text string, sopts sendOptions
 		ConversationKeyVersion: keyVer,
 	}
 
-	// Attach an encrypted media file, if requested.
+	// Initialize an encrypted media upload before building the message so the
+	// attachment descriptor can carry its media_hash_key; the file itself is
+	// encrypted after the message is built (v1 derives per-attachment keys
+	// from the message event).
+	var pendingFile *pendingMediaUpload
 	if sopts.filePath != "" {
-		att, err := s.uploadMedia(signConvID, sopts.filePath, rawKey)
+		pending, err := s.initMediaUpload(signConvID, sopts.filePath)
 		if err != nil {
 			return err
 		}
-		params.Attachments = []chatxdk.AttachmentDescriptor{*att}
+		pendingFile = pending
+		params.Attachments = []chatxdk.AttachmentDescriptor{*pending.descriptor}
 	}
 
 	var payload *chatxdk.SendPayload
@@ -1424,10 +1439,17 @@ func (s *chatSession) sendMessage(conversationID, text string, sopts sendOptions
 		return fmt.Errorf("failed to encrypt message: %w", err)
 	}
 
+	if pendingFile != nil {
+		if err := s.finishMediaUpload(signConvID, pendingFile, payload.EventB64, rawKey, keyVer); err != nil {
+			return err
+		}
+	}
+
 	resp, err := api.SendChatMessage(s.client, signConvID, api.ChatSendBody{
 		MessageID:                    payload.MessageID,
-		EncodedMessageCreateEvent:    payload.EncryptedContent,
-		EncodedMessageEventSignature: payload.EncodedEventSignature,
+		EncodedMessageCreateEvent:    payload.EncodedMessageCreateEvent,
+		EncodedMessageEventSignature: payload.EncodedMessageEventSignature,
+		XdkVersion:                   payload.XdkVersion,
 	}, s.opts)
 	if err != nil {
 		return err
@@ -1541,7 +1563,34 @@ func (s *chatSession) downloadMedia(conversationID, mediaHashKey, outPath string
 		return err
 	}
 
-	// Try newest key first; the right version decrypts, others fail cleanly.
+	// Prefer DecryptFile with the carrying message event (required for v1
+	// per-attachment derived keys; also handles v0). Fall back to trying each
+	// conversation key directly for older v0 media outside the recent backlog.
+	var plaintext []byte
+	if result != nil {
+		for _, ev := range result.Events {
+			msg := ev.Event.AsMessage()
+			if msg == nil || ev.OriginalB64 == "" {
+				continue
+			}
+			for _, ref := range msg.MediaHashes {
+				if ref.MediaHashKey == mediaHashKey {
+					if pt, derr := s.chat.DecryptFile(chatxdk.DecryptFileParams{
+						Encrypted:        ciphertext,
+						EventB64:         ev.OriginalB64,
+						ConversationKeys: keys,
+						MediaHashKey:     mediaHashKey,
+					}); derr == nil {
+						plaintext = pt
+					}
+					break
+				}
+			}
+			if plaintext != nil {
+				break
+			}
+		}
+	}
 	versions := make([]string, 0, len(keys))
 	for v := range keys {
 		versions = append(versions, v)
@@ -1549,11 +1598,15 @@ func (s *chatSession) downloadMedia(conversationID, mediaHashKey, outPath string
 	sort.Slice(versions, func(i, j int) bool {
 		return api.CompareChatKeyVersions(versions[i], versions[j]) > 0
 	})
-	var plaintext []byte
-	for _, v := range versions {
-		if pt, derr := s.chat.DecryptStream(ciphertext, keys[v]); derr == nil {
-			plaintext = pt
-			break
+	if plaintext == nil {
+		for _, v := range versions {
+			if pt, derr := s.chat.DecryptFileWithKey(chatxdk.DecryptFileWithKeyParams{
+				Encrypted: ciphertext,
+				Key:       keys[v],
+			}); derr == nil {
+				plaintext = pt
+				break
+			}
 		}
 	}
 	if plaintext == nil {
@@ -1629,6 +1682,18 @@ func (s *chatSession) addGroupMembers(conversationID string, newMembers []string
 		}
 	}
 
+	// PrepareGroupMembersChange takes plaintext CurrentTitle and re-encrypts
+	// it under the rotated key, so decrypt the existing encrypted group_name
+	// before preparing the change.
+	currentTitle := ""
+	if meta.GroupName != "" {
+		title, err := s.decryptGroupName(conversationID, meta.GroupName)
+		if err != nil {
+			return fmt.Errorf("could not decrypt group title before rotating key: %w", err)
+		}
+		currentTitle = title
+	}
+
 	// The rotated key is wrapped to the full new roster (current + new).
 	roster := append(append([]string{}, current...), newIDs...)
 	inputs, err := s.latestKeyInputs(roster)
@@ -1641,7 +1706,7 @@ func (s *chatSession) addGroupMembers(conversationID string, newMembers []string
 		NewMemberIDs:                        newIDs,
 		CurrentMemberIDs:                    meta.MemberIDs,
 		CurrentAdminIDs:                     meta.AdminIDs,
-		CurrentTitle:                        meta.GroupName,
+		CurrentTitle:                        currentTitle,
 		CurrentAvatarURL:                    meta.GroupAvatarURL,
 		CurrentTTLMsec:                      meta.MessageTTLMs,
 		CurrentScreenCaptureBlockingEnabled: meta.ScreenCaptureBlockingEnabled,
@@ -1691,40 +1756,73 @@ func mediaTypeForMime(mime string) int32 {
 	}
 }
 
-// uploadMedia encrypts a local file under the conversation key, uploads the
-// ciphertext, and returns an attachment descriptor referencing it.
-func (s *chatSession) uploadMedia(conversationID, path string, conversationKey []byte) (*chatxdk.AttachmentDescriptor, error) {
+// pendingMediaUpload holds an initialized upload waiting on the message's
+// EventB64 before encrypting and appending the file bytes.
+type pendingMediaUpload struct {
+	sessionID  string
+	plaintext  []byte
+	mime       string
+	descriptor *chatxdk.AttachmentDescriptor
+}
+
+// initMediaUpload reads a local file, reserves a media_hash_key with the
+// upload initialize endpoint, and returns its attachment descriptor.
+func (s *chatSession) initMediaUpload(conversationID, path string) (*pendingMediaUpload, error) {
 	plaintext, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("could not read %s: %w", path, err)
 	}
-	ciphertext, err := s.chat.EncryptStream(plaintext, conversationKey)
+	encSize, err := chatxdk.EncryptedFileSize(uint64(len(plaintext)))
 	if err != nil {
-		return nil, fmt.Errorf("could not encrypt media: %w", err)
+		return nil, fmt.Errorf("could not compute encrypted size: %w", err)
 	}
-	sessionID, mediaHashKey, err := api.InitializeChatMediaUpload(s.client, conversationID, len(ciphertext), s.opts)
+	sessionID, mediaHashKey, err := api.InitializeChatMediaUpload(s.client, conversationID, int(encSize), s.opts)
 	if err != nil {
-		return nil, err
-	}
-	if err := api.UploadChatMedia(s.client, sessionID, conversationID, mediaHashKey, ciphertext, s.opts); err != nil {
 		return nil, err
 	}
 
 	mime, _ := chatxdk.DetectMimeType(plaintext)
 	mediaType := mediaTypeForMime(mime)
+	sum := sha256.Sum256(plaintext)
+	sumB64 := base64.StdEncoding.EncodeToString(sum[:])
 	att := &chatxdk.AttachmentDescriptor{
-		AttachmentType: "media",
-		MediaHashKey:   mediaHashKey,
-		FilesizeBytes:  int64(len(plaintext)),
-		Filename:       filepath.Base(path),
-		MediaType:      &mediaType,
+		AttachmentType:  "media",
+		MediaHashKey:    mediaHashKey,
+		FilesizeBytes:   int64(encSize),
+		Filename:        filepath.Base(path),
+		MediaType:       &mediaType,
+		PlaintextSHA256: &sumB64,
 	}
 	if dim, err := chatxdk.DetectImageDimensions(plaintext); err == nil && dim != nil {
 		att.Width = int64(dim.Width)
 		att.Height = int64(dim.Height)
 	}
-	color.New(color.Faint).Fprintf(os.Stderr, "  uploaded %s (%s, %d bytes)\n", att.Filename, mime, len(plaintext))
-	return att, nil
+	return &pendingMediaUpload{
+		sessionID:  sessionID,
+		plaintext:  plaintext,
+		mime:       mime,
+		descriptor: att,
+	}, nil
+}
+
+// finishMediaUpload encrypts the file under the outgoing message's attachment
+// key and appends + finalizes the upload session.
+func (s *chatSession) finishMediaUpload(conversationID string, pending *pendingMediaUpload, eventB64 string, conversationKey []byte, conversationKeyVersion string) error {
+	ciphertext, err := s.chat.EncryptFile(chatxdk.EncryptFileParams{
+		File:                   pending.plaintext,
+		EventB64:               eventB64,
+		MediaHashKey:           pending.descriptor.MediaHashKey,
+		ConversationKey:        conversationKey,
+		ConversationKeyVersion: conversationKeyVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("could not encrypt media: %w", err)
+	}
+	if err := api.UploadChatMedia(s.client, pending.sessionID, conversationID, pending.descriptor.MediaHashKey, ciphertext, s.opts); err != nil {
+		return err
+	}
+	color.New(color.Faint).Fprintf(os.Stderr, "  uploaded %s (%s, %d bytes)\n", pending.descriptor.Filename, pending.mime, len(pending.plaintext))
+	return nil
 }
 
 // prepareOneToOneKey generates a conversation key for a 1:1 conversation,
@@ -1819,7 +1917,7 @@ func (s *chatSession) rotateConversationKey(conversationID string, skipConfirm b
 		return err
 	}
 	fmt.Printf("%s %s\n", color.GreenString("✓ rotated key of"), api.ChatConversationPathID(confirmedID))
-	color.New(color.Faint).Printf("  new key version %s, wrapped to %d participant(s)\n", prepared.ConversationKeyVersion, len(prepared.ParticipantKeys))
+	color.New(color.Faint).Printf("  new key version %s, wrapped to %d participant(s)\n", prepared.ConversationKeyVersion, len(prepared.ConversationParticipantKeys))
 	return nil
 }
 
@@ -1846,9 +1944,9 @@ func (s *chatSession) latestKeyInputs(userIDs []string) ([]chatxdk.PublicKeyInpu
 			}
 		}
 		inputs = append(inputs, chatxdk.PublicKeyInput{
-			UserID:     uid,
-			PublicKey:  latest.PublicKey,
-			KeyVersion: latest.Version,
+			UserID:            uid,
+			IdentityPublicKey: latest.PublicKey,
+			PublicKeyVersion:  latest.Version,
 		})
 	}
 	return inputs, nil
@@ -1857,36 +1955,41 @@ func (s *chatSession) latestKeyInputs(userIDs []string) ([]chatxdk.PublicKeyInpu
 // preparedChangeToRequest maps a prepared conversation change into the
 // /2/chat/conversations/:id/keys request shape.
 func preparedChangeToRequest(prep *chatxdk.PreparedConversationChange, signingPublicKey string) map[string]any {
-	participantKeys := make([]map[string]any, 0, len(prep.ParticipantKeys))
-	for _, pk := range prep.ParticipantKeys {
+	participantKeys := make([]map[string]any, 0, len(prep.ConversationParticipantKeys))
+	for _, pk := range prep.ConversationParticipantKeys {
 		participantKeys = append(participantKeys, map[string]any{
 			"user_id":                    pk.UserID,
-			"encrypted_conversation_key": pk.EncryptedKey,
+			"encrypted_conversation_key": pk.EncryptedConversationKey,
 			"public_key_version":         pk.PublicKeyVersion,
 		})
 	}
 	actionSignatures := make([]map[string]any, 0, len(prep.ActionSignatures))
 	for _, sig := range prep.ActionSignatures {
+		pubKey := sig.MessageEventSignature.SigningPublicKey
+		if pubKey == "" {
+			pubKey = signingPublicKey
+		}
 		entry := map[string]any{
 			"message_id":                   sig.MessageID,
 			"encoded_message_event_detail": sig.EncodedMessageEventDetail,
 			"message_event_signature": map[string]any{
-				"signature":          sig.Signature,
-				"signature_version":  sig.SignatureVersion,
-				"public_key_version": sig.PublicKeyVersion,
-				"signing_public_key": signingPublicKey,
+				"signature":          sig.MessageEventSignature.Signature,
+				"signature_version":  sig.MessageEventSignature.SignatureVersion,
+				"public_key_version": sig.MessageEventSignature.PublicKeyVersion,
+				"signing_public_key": pubKey,
 			},
-		}
-		if sig.SignaturePayload != "" {
-			entry["signature_payload"] = sig.SignaturePayload
 		}
 		actionSignatures = append(actionSignatures, entry)
 	}
-	return map[string]any{
+	body := map[string]any{
 		"conversation_key_version":      prep.ConversationKeyVersion,
 		"conversation_participant_keys": participantKeys,
 		"action_signatures":             actionSignatures,
 	}
+	if prep.EncryptedTitle != nil {
+		body["encrypted_title"] = *prep.EncryptedTitle
+	}
+	return body
 }
 
 // -----------------------------------------------------------------

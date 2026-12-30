@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -121,11 +122,19 @@ func mockPreparedChange() *chatxdk.PreparedConversationChange {
 	return &chatxdk.PreparedConversationChange{
 		ConversationID:         "1:2",
 		ConversationKeyVersion: "v9",
-		ParticipantKeys: []chatxdk.EncryptedKeyForRecipient{
-			{UserID: "7", EncryptedKey: "enc-key", PublicKeyVersion: "1700"},
+		ConversationParticipantKeys: []chatxdk.ConversationParticipantKey{
+			{UserID: "7", EncryptedConversationKey: "enc-key", PublicKeyVersion: "1700"},
 		},
 		ActionSignatures: []chatxdk.ActionSignature{
-			{MessageID: "m1", EncodedMessageEventDetail: "detail", Signature: "sig", SignatureVersion: "7", PublicKeyVersion: "1700"},
+			{
+				MessageID:                 "m1",
+				EncodedMessageEventDetail: "detail",
+				MessageEventSignature: chatxdk.MessageEventSignature{
+					Signature:        "sig",
+					SignatureVersion: "7",
+					PublicKeyVersion: "1700",
+				},
+			},
 		},
 	}
 }
@@ -147,9 +156,6 @@ func TestPreparedChangeToRequestShape(t *testing.T) {
 	assert.Equal(t, "m1", sigs[0]["message_id"])
 	mes := sigs[0]["message_event_signature"].(map[string]any)
 	assert.Equal(t, "signing-pub", mes["signing_public_key"])
-	// signature_payload is omitted when empty.
-	_, has := sigs[0]["signature_payload"]
-	assert.False(t, has)
 }
 
 // addMembersStubClient serves the requests addGroupMembers makes and records
@@ -193,7 +199,7 @@ func TestAddGroupMembersSignsGroupSettings(t *testing.T) {
 			defer chat.Close()
 			keys, err := chat.GenerateKeypairs()
 			require.NoError(t, err)
-			require.NoError(t, chat.SetIdentity("42", "1"))
+			require.NoError(t, chat.SetIdentity(chatxdk.SetIdentityParams{UserID: "42", SigningKeyVersion: "1"}))
 
 			client := &addMembersStubClient{
 				conversation: `{"data":{"id":"g100","type":"group","member_ids":["42","7"],"admin_ids":["42"]` + tt.settings + `}}`,
@@ -205,18 +211,23 @@ func TestAddGroupMembersSignsGroupSettings(t *testing.T) {
 			var body struct {
 				ConversationKeyVersion string `json:"conversation_key_version"`
 				ActionSignatures       []struct {
-					SignaturePayload string `json:"signature_payload"`
+					MessageID             string                        `json:"message_id"`
+					MessageEventSignature chatxdk.MessageEventSignature `json:"message_event_signature"`
 				} `json:"action_signatures"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(client.posted), &body))
-			var memberAdd string
-			for _, sig := range body.ActionSignatures {
-				if strings.HasPrefix(sig.SignaturePayload, "GroupChangeEvent.GroupMemberAddChange,") {
-					memberAdd = sig.SignaturePayload
-				}
-			}
-			require.NotEmpty(t, memberAdd, "no member-add signature in the request")
-			assert.True(t, strings.HasSuffix(memberAdd, ","+fmt.Sprintf(tt.want, body.ConversationKeyVersion)), memberAdd)
+			require.Len(t, body.ActionSignatures, 2)
+			memberAdd := body.ActionSignatures[1]
+			sigBytes, err := base64.RawStdEncoding.DecodeString(memberAdd.MessageEventSignature.Signature)
+			require.NoError(t, err)
+			wantPayload := fmt.Sprintf("GroupChangeEvent.GroupMemberAddChange,%s,42,g100,300,42,7,42,null,null,%s,null,signature_version=%s",
+				memberAdd.MessageID,
+				fmt.Sprintf(tt.want, body.ConversationKeyVersion),
+				memberAdd.MessageEventSignature.SignatureVersion,
+			)
+			valid, err := chat.Verify(memberAdd.MessageEventSignature.SigningPublicKey, sigBytes, []byte(wantPayload))
+			require.NoError(t, err)
+			assert.True(t, valid, "member-add signature did not verify over %s", wantPayload)
 		})
 	}
 }
